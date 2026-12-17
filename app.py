@@ -7,11 +7,14 @@ running on free ZeroGPU.
 from __future__ import annotations
 
 import json
+import os
+import re
 import time
-from typing import Tuple
+from typing import List, Optional, Tuple
 
 import gradio as gr
 import torch
+from pypdf import PdfReader
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 try:
@@ -95,15 +98,59 @@ def _generate_slm_response(question: str, context_block: str, has_local_groundin
     return _tokenizer.decode(generated_ids, skip_special_tokens=True).strip()
 
 
+def _extract_uploaded_rag_chunks(
+    file_path: Optional[str], question: str, top_k: int = 3
+) -> List[Tuple[str, float]]:
+    """Extract text from an uploaded PDF/TXT/MD file and retrieve top matching chunks."""
+    if not file_path or not os.path.exists(file_path):
+        return []
+
+    ext = os.path.splitext(file_path)[1].lower()
+    raw_text = ""
+    if ext == ".pdf":
+        reader = PdfReader(file_path)
+        raw_text = "\n".join(page.extract_text() or "" for page in reader.pages)
+    else:
+        with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
+            raw_text = f.read()
+
+    raw_text = re.sub(r"\s+", " ", raw_text).strip()
+    if not raw_text:
+        return []
+
+    # Chunk into ~500-char windows with 100-char overlap
+    chunks: List[str] = []
+    step = 400
+    for i in range(0, len(raw_text), step):
+        chunk = raw_text[i : i + 500].strip()
+        if chunk:
+            chunks.append(chunk)
+
+    q_tokens = set(re.findall(r"[a-z0-9]+", question.lower()))
+    if not q_tokens:
+        return [(c, 0.5) for c in chunks[:top_k]]
+
+    scored: List[Tuple[str, float]] = []
+    for c in chunks:
+        c_tokens = set(re.findall(r"[a-z0-9]+", c.lower()))
+        overlap = len(q_tokens & c_tokens)
+        score = overlap / max(1, len(q_tokens))
+        scored.append((c, score))
+
+    scored.sort(key=lambda x: x[1], reverse=True)
+    return scored[:top_k]
+
+
 @spaces.GPU(duration=60)
-def run_clinical_query(question: str) -> Tuple[str, str, str, str]:
-    """Execute Hybrid GraphRAG + Guardrail Audit + SLM Synthesis for any clinical query."""
+def run_clinical_query(question: str, uploaded_file: Optional[str] = None) -> Tuple[str, str, str, str]:
+    """Execute Hybrid GraphRAG + Custom Document RAG + Guardrail Audit + SLM Synthesis."""
     question = (question or "").strip()
     if not question:
         return "Please enter a clinical question.", "N/A", "No path", "No passages"
 
     t0 = time.time()
     linked_entities = linker.link(question)
+    doc_chunks = _extract_uploaded_rag_chunks(uploaded_file, question, top_k=3)
 
     graph_path = None
     if len(linked_entities) >= 2:
@@ -146,8 +193,14 @@ def run_clinical_query(question: str) -> Tuple[str, str, str, str]:
             f"Citation: {audit_res['details'].get('citation', 'FDA Regulatory Warning')}"
         )
     else:
-        has_local_grounding = bool(path_lines) or (top_score >= 0.45)
+        has_local_grounding = bool(path_lines) or (top_score >= 0.45) or bool(doc_chunks)
         context_parts = []
+        if doc_chunks:
+            doc_name = os.path.basename(uploaded_file) if uploaded_file else "Uploaded Document"
+            context_parts.append(
+                f"[UPLOADED DOCUMENT RAG EVIDENCE: {doc_name}]\n"
+                + "\n".join(f"- (score={s:.2f}) {c}" for c, s in doc_chunks)
+            )
         if path_lines:
             context_parts.append("[VERIFIED PRIMEKG PATH]\n" + "\n".join(path_lines))
         if passages and top_score >= 0.35:
@@ -189,13 +242,21 @@ def run_clinical_query(question: str) -> Tuple[str, str, str, str]:
     status += f"\nLatency: {latency_ms} ms"
 
     path_md = "\n".join(path_lines) if path_lines else "No direct edge in local PrimeKG subset."
-    passages_md = (
-        "\n\n".join(
-            f"[{p['source']} | score={p['blended_score']:.3f}]\n{p['text']}" for p in passages
+    evidence_sections = []
+    if doc_chunks:
+        doc_name = os.path.basename(uploaded_file) if uploaded_file else "Uploaded File"
+        evidence_sections.append(
+            f"=== Uploaded Document RAG ({doc_name}) ===\n"
+            + "\n\n".join(f"[score={s:.2f}] {c}" for c, s in doc_chunks)
         )
-        if passages
-        else "No clinical trial passages retrieved."
-    )
+    if passages:
+        evidence_sections.append(
+            "=== Built-in Clinical Corpus ===\n"
+            + "\n\n".join(
+                f"[{p['source']} | score={p['blended_score']:.3f}]\n{p['text']}" for p in passages
+            )
+        )
+    passages_md = "\n\n".join(evidence_sections) if evidence_sections else "No clinical trial passages retrieved."
 
     return answer, status, path_md, passages_md
 
@@ -224,13 +285,21 @@ with gr.Blocks(title="Pharma-SLM Neurosymbolic") as demo:
         """
     )
 
-    with gr.Tab("1. Clinical Query & GraphRAG"):
-        query_in = gr.Textbox(
-            label="Clinical Question (ask anything in pharmacology/medicine)",
-            placeholder="e.g., What is the mechanism of Ibuprofen, or Can Baricitinib treat Severe COVID-19?",
-            lines=2,
-        )
-        run_btn = gr.Button("Run Neurosymbolic SLM", variant="primary")
+    with gr.Tab("1. Clinical Query, RAG & GraphRAG"):
+        with gr.Row():
+            query_in = gr.Textbox(
+                label="Clinical Question (ask anything or query your uploaded document)",
+                placeholder="e.g., Summarize contraindications in the uploaded drug label, or Can Baricitinib treat Severe COVID-19?",
+                lines=3,
+                scale=3,
+            )
+            file_in = gr.File(
+                label="Optional: Upload PDF / TXT / MD for Custom RAG",
+                file_types=[".pdf", ".txt", ".md"],
+                type="filepath",
+                scale=1,
+            )
+        run_btn = gr.Button("Run Neurosymbolic SLM + RAG", variant="primary")
         gr.Examples(
             examples=[
                 ["Can Baricitinib treat Severe COVID-19?"],
@@ -250,7 +319,7 @@ with gr.Blocks(title="Pharma-SLM Neurosymbolic") as demo:
 
         run_btn.click(
             fn=run_clinical_query,
-            inputs=query_in,
+            inputs=[query_in, file_in],
             outputs=[answer_out, status_out, path_out, passages_out],
         )
 
